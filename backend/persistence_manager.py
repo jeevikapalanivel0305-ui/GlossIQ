@@ -2,53 +2,74 @@ import json
 import os
 from datetime import datetime
 
-MASTER_STORE = "backend/glossary_master.json"
-_SS_MASTER_KEY = "_wm_master_store"  # Shared session_state key with WorkflowManager
+from backend.projects import ProjectPath
 
+MASTER_STORE = ProjectPath("glossary_master.json")   # per project
+RBAC_STORE = "backend/rbac_store.json"
+
+# ── Default RBAC data (used when no persisted file exists) ─────────────────
+_DEFAULT_RBAC = {
+    "users": {
+        "jeevika.palanivelu@ilink-systems.com": {"name": "Jeevika", "email": "jeevika.palanivelu@ilink-systems.com", "password": "user321", "role": "Administrator", "can_read": True, "can_approve": True, "can_reject": True, "can_suggest": True, "can_edit_glossary": True},
+    },
+    "roles": {
+        "Administrator": {"can_read": True, "can_approve": True, "can_reject": True, "can_suggest": True, "can_edit_glossary": True, "can_manage_rbac": True},
+        "Reader": {"can_read": True, "can_approve": False, "can_reject": False, "can_suggest": False, "can_edit_glossary": False, "can_manage_rbac": False},
+    },
+}
+
+
+def _load_rbac_store():
+    """Load RBAC users and roles from persistent JSON file."""
+    if not os.path.exists(RBAC_STORE):
+        return None
+    try:
+        with open(RBAC_STORE, 'r') as f:
+            return json.load(f)
+    except (json.JSONDecodeError, IOError):
+        return None
+
+
+def _save_rbac_store(users, roles):
+    """Save RBAC users and roles to persistent JSON file."""
+    os.makedirs(os.path.dirname(RBAC_STORE), exist_ok=True)
+    with open(RBAC_STORE, 'w') as f:
+        json.dump({"users": users, "roles": roles}, f, indent=4)
+
+
+def load_rbac():
+    """Return (users_dict, roles_dict) from persisted store or defaults."""
+    data = _load_rbac_store()
+    if data and "users" in data and "roles" in data:
+        return data["users"], data["roles"]
+    return dict(_DEFAULT_RBAC["users"]), dict(_DEFAULT_RBAC["roles"])
+
+
+def save_rbac(users, roles):
+    """Persist current RBAC state to disk."""
+    _save_rbac_store(users, roles)
 
 class PersistenceManager:
     """
     Manages the persistent storage and versioning of approved glossary terms.
     Implements Granular SCD Type 2 (Term-Level Versioning).
     """
-
+    
     @staticmethod
     def _load_store():
-        """Load master store, using session_state as primary cache."""
-        try:
-            import streamlit as st
-            if _SS_MASTER_KEY in st.session_state:
-                return dict(st.session_state[_SS_MASTER_KEY])
-        except Exception:
-            pass
         if not os.path.exists(MASTER_STORE):
             return {}
         try:
             with open(MASTER_STORE, 'r') as f:
-                data = json.load(f)
-            try:
-                import streamlit as st
-                st.session_state[_SS_MASTER_KEY] = data
-            except Exception:
-                pass
-            return data
-        except Exception:
+                return json.load(f)
+        except:
             return {}
 
     @staticmethod
     def _save_store(data):
-        """Save master store to session_state and disk."""
-        try:
-            import streamlit as st
-            st.session_state[_SS_MASTER_KEY] = data
-        except Exception:
-            pass
         os.makedirs(os.path.dirname(MASTER_STORE), exist_ok=True)
-        try:
-            with open(MASTER_STORE, 'w') as f:
-                json.dump(data, f, indent=4)
-        except Exception:
-            pass  # session_state still has data
+        with open(MASTER_STORE, 'w') as f:
+            json.dump(data, f, indent=4)
 
     @classmethod
     def get_all_versions(cls, asset_guids):
@@ -71,22 +92,29 @@ class PersistenceManager:
         return all_data if found else None
 
     @classmethod
-    def get_all_stored_summaries(cls):
+    def get_all_stored_summaries(cls, source_filter=None):
         """
         Returns a list of summaries for all assets in the master store.
+        When source_filter is set (e.g. "Databricks Unity Catalog"), only assets
+        that have at least one record matching that Source are returned, and
+        Active Terms / Total History counts reflect only those filtered records.
         """
         store = cls._load_store()
         summaries = []
         
         for guid, records in store.items():
             if not records: continue
+
+            filtered = [r for r in records if r.get("Source") == source_filter] if source_filter else records
+            if not filtered:
+                continue
             
-            # Find the most recent update
-            sorted_records = sorted(records, key=lambda x: x.get("Stored At", ""), reverse=True)
+            # Find the most recent update within filtered records
+            sorted_records = sorted(filtered, key=lambda x: x.get("Stored At", ""), reverse=True)
             latest = sorted_records[0]
             
-            # Count active records
-            active_count = sum(1 for r in records if r.get("Active") == 1)
+            # Count active records within filtered set
+            active_count = sum(1 for r in filtered if r.get("Active") == 1)
             
             table_name = latest.get("table_name", latest.get("Original Name", "Unknown Asset"))
             
@@ -94,28 +122,34 @@ class PersistenceManager:
                 "Asset GUID": guid,
                 "Asset Name": table_name,
                 "Active Terms": active_count,
-                "Total History": len(records),
+                "Total History": len(filtered),
                 "Last Updated": latest.get("Stored At", "N/A"),
-                "Version": latest.get("Version", 1)  # Fixed: Added Version key
+                "Version": latest.get("Version", 1)
             })
             
         return summaries
 
     @classmethod
-    def get_dashboard_metrics(cls):
+    def get_dashboard_metrics(cls, source_filter=None):
         """
         Aggregates global metrics for the Executive Dashboard.
         Ensures active terms are unique per asset.
+        When source_filter is set (e.g. "Databricks Unity Catalog"), only records
+        matching that Source value are counted.
         """
         store = cls._load_store()
-        total_assets = len(store)
+        total_assets = 0
         total_active_terms = 0
         total_history_records = 0
         
         for records in store.values():
-            total_history_records += len(records)
+            filtered = [r for r in records if r.get("Source") == source_filter] if source_filter else records
+            if not filtered:
+                continue
+            total_assets += 1
+            total_history_records += len(filtered)
             active_ids = set()
-            for r in records:
+            for r in filtered:
                 if r.get("Active") == 1:
                     t_id = r.get("entity_guid") or r.get("Physical Term") or r.get("Original Name")
                     if t_id and t_id not in active_ids:
